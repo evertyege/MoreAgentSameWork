@@ -276,6 +276,12 @@ test('5. Boundary check (check-diff) catches uncommitted AND committed branch ch
   const badCommitted = runCollab(['check-diff', '--agent', 'antigravity', '--task', 'auth', '--json'], wtDir);
   assert.equal(badCommitted.status, 2);
   assert.deepEqual(badCommitted.json.violations, ['package.json']);
+
+  // Whole-repo scope ('.') passes check-diff on all touched files
+  assert.equal(runCollab(['claim', '--agent', 'antigravity', '--task', 'auth', '--scope', '.', '--replace'], wtDir).status, 0);
+  const wholeRepoDiff = runCollab(['check-diff', '--agent', 'antigravity', '--task', 'auth', '--json'], wtDir);
+  assert.equal(wholeRepoDiff.status, 0);
+  assert.deepEqual(wholeRepoDiff.json.violations, []);
 });
 
 test('6. Hot-file guard flags package.json and caps default TTL at 15 minutes', () => {

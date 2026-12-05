@@ -93,11 +93,33 @@ function runGit(cwd, args) {
   });
 }
 
+function canonicalizeFsPath(inputPath) {
+  const resolved = path.resolve(inputPath);
+  const tail = [];
+  let cur = resolved;
+  while (true) {
+    if (fs.existsSync(cur)) {
+      try {
+        const realBase = fs.realpathSync.native(cur);
+        return tail.length > 0 ? path.join(realBase, ...tail.reverse()) : realBase;
+      } catch {
+        return resolved;
+      }
+    }
+    const parent = path.dirname(cur);
+    if (parent === cur) {
+      return resolved;
+    }
+    tail.push(path.basename(cur));
+    cur = parent;
+  }
+}
+
 function findNonGitProjectRoot(startDir) {
-  const homeLower = path.resolve(os.homedir()).toLowerCase();
-  const tmpLower = path.resolve(os.tmpdir()).toLowerCase();
+  const homeLower = canonicalizeFsPath(os.homedir()).toLowerCase();
+  const tmpLower = canonicalizeFsPath(os.tmpdir()).toLowerCase();
   const ancestors = [];
-  let cur = path.resolve(startDir);
+  let cur = canonicalizeFsPath(startDir);
   while (true) {
     const curLower = cur.toLowerCase();
     if (ancestors.length > 0 && (curLower === homeLower || curLower === tmpLower)) {
@@ -125,14 +147,15 @@ function findNonGitProjectRoot(startDir) {
       return dir;
     }
   }
-  return path.resolve(startDir);
+  return canonicalizeFsPath(startDir);
 }
 
 function resolveProjectContext(cwdInput, explicitStateDir) {
-  const cwd = path.resolve(cwdInput || process.cwd());
-  if (!fs.existsSync(cwd)) {
-    throw new CliError(`Working directory does not exist: ${cwd}`);
+  const rawCwd = path.resolve(cwdInput || process.cwd());
+  if (!fs.existsSync(rawCwd)) {
+    throw new CliError(`Working directory does not exist: ${rawCwd}`);
   }
+  const cwd = canonicalizeFsPath(rawCwd);
 
   const commonRes = runGit(cwd, ['rev-parse', '--git-common-dir']);
   const topRes = runGit(cwd, ['rev-parse', '--show-toplevel']);
@@ -143,12 +166,12 @@ function resolveProjectContext(cwdInput, explicitStateDir) {
   let mainRepoRoot = cwd;
 
   if (isGit) {
-    gitCommonDir = path.resolve(cwd, commonRes.stdout.trim());
+    gitCommonDir = canonicalizeFsPath(path.resolve(cwd, commonRes.stdout.trim()));
     if (topRes.status === 0 && topRes.stdout.trim()) {
-      worktreeRoot = path.resolve(cwd, topRes.stdout.trim());
+      worktreeRoot = canonicalizeFsPath(path.resolve(cwd, topRes.stdout.trim()));
     }
     if (path.basename(gitCommonDir).toLowerCase() === '.git') {
-      mainRepoRoot = path.dirname(gitCommonDir);
+      mainRepoRoot = canonicalizeFsPath(path.dirname(gitCommonDir));
     } else {
       mainRepoRoot = worktreeRoot;
     }
@@ -306,9 +329,15 @@ function isRealOsAbsolutePath(trimmed, rootDir) {
     return true;
   }
   if (process.platform !== 'win32' && trimmed.startsWith('/') && rootDir) {
-    const resolvedRoot = path.resolve(rootDir);
-    const resolvedInput = path.resolve(trimmed);
-    if (resolvedInput === resolvedRoot || resolvedInput.startsWith(`${resolvedRoot}${path.sep}`)) {
+    const canonRoot = canonicalizeFsPath(rootDir);
+    const wildcardMatch = trimmed.match(/(\/[^/]*[*?].*)$/);
+    const basePart = wildcardMatch ? trimmed.slice(0, trimmed.length - wildcardMatch[1].length) || '/' : trimmed;
+    const canonInput = canonicalizeFsPath(basePart);
+    if (canonInput === canonRoot || canonInput.startsWith(`${canonRoot}${path.sep}`)) {
+      return true;
+    }
+    const repoRelativeCandidate = path.join(canonRoot, trimmed.replace(/^\/+/, ''));
+    if (!fs.existsSync(repoRelativeCandidate) && fs.existsSync(basePart)) {
       return true;
     }
   }
@@ -320,17 +349,17 @@ function normalizeScopePath(raw, rootDir = null) {
     throw new CliError('Scope path cannot be empty.');
   }
   let p = String(raw).trim();
-  if (p === '') {
-    throw new CliError('Scope path cannot be empty.');
+  if (p === '' || p === '.') {
+    return '';
   }
 
   if (rootDir && isRealOsAbsolutePath(p, rootDir)) {
-    const resolvedRoot = path.resolve(rootDir);
+    const resolvedRoot = canonicalizeFsPath(rootDir);
     // Preserve trailing wildcard suffix if caller passed e.g. E:\repo\src\*
     const wildcardMatch = p.match(/([\\/][^\\/]*[*?].*)$/);
     const basePart = wildcardMatch ? p.slice(0, p.length - wildcardMatch[1].length) : p;
     const suffixPart = wildcardMatch ? wildcardMatch[1] : '';
-    const resolvedBase = path.resolve(basePart || resolvedRoot);
+    const resolvedBase = canonicalizeFsPath(basePart || resolvedRoot);
     const rel = path.relative(resolvedRoot, resolvedBase);
     if (rel.startsWith('..') || path.isAbsolute(rel)) {
       throw new CliError(`Scope path "${raw}" is outside repository root "${resolvedRoot}".`);
@@ -445,6 +474,7 @@ function scopesOverlap(scopeA, scopeB) {
 }
 
 function pathMatchesScope(filePath, scope) {
+  if (scope === '' || scope === '.') return true;
   const normFile = normalizeScopePath(filePath).toLowerCase();
   const normScope = normalizeScopePath(scope).toLowerCase();
   if (normScope === '') return true;
@@ -903,9 +933,11 @@ function handleWorktree(ctx, subAction, opts) {
     }));
 
     const enriched = entries.map((wt) => {
-      const normWt = path.resolve(wt.path).toLowerCase();
+      const normWt = canonicalizeFsPath(wt.path).toLowerCase();
       const matching = claims.filter(
-        (c) => (c.worktree && path.resolve(c.worktree).toLowerCase() === normWt) || (c.branch && c.branch === wt.branch)
+        (c) =>
+          (c.worktree && canonicalizeFsPath(c.worktree).toLowerCase() === normWt) ||
+          (c.branch && c.branch === wt.branch)
       );
       return { ...wt, claims: matching.map((m) => `${m.agent}/${m.task}`) };
     });
@@ -942,14 +974,16 @@ function handleWorktree(ctx, subAction, opts) {
       );
     }
 
-    const targetPath = path.resolve(opts.single.path || defaultPath);
+    const targetPath = canonicalizeFsPath(opts.single.path || defaultPath);
     const branch = opts.single.branch || defaultBranch;
     const mainGitInfo = detectGitBranchAndHead(ctx.mainRepoRoot);
     const baseRef = opts.single.base || mainGitInfo.branch || 'HEAD';
 
     const existingWorktrees = listGitWorktrees(ctx.mainRepoRoot);
     const normTarget = targetPath.toLowerCase();
-    const existingByPath = existingWorktrees.find((w) => path.resolve(w.path).toLowerCase() === normTarget);
+    const existingByPath = existingWorktrees.find(
+      (w) => canonicalizeFsPath(w.path).toLowerCase() === normTarget
+    );
     const existingByBranch = existingWorktrees.find((w) => w.branch === branch);
 
     let reused = false;
