@@ -1,0 +1,4 @@
+interface:
+  display_name: "Multi-Agent Collab"
+  short_description: "Coordinate Claude, Antigravity, and Codex without collisions"
+  default_prompt: "Use $multi-agent-collab to inspect active agent claims, isolate work, and coordinate edits safely."
