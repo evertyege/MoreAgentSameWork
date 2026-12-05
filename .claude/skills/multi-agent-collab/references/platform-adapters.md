@@ -25,13 +25,27 @@ Regardless of which copy of `collab.mjs` an agent executes (`.agents/skills/...`
 
 ---
 
-## 3. Installing and Checking Parity
+## 3. Hard Enforcement Hooks (`scripts/guard.mjs`)
+
+To enforce claims mechanically even across long compacted sessions, install the guard hooks with `--with-hooks`:
+
+| Platform | Hook Config File | Enforcement Mechanism |
+| :--- | :--- | :--- |
+| **Antigravity** | `.agents/hooks.json` | `PreToolUse` returns `{"decision":"deny"}` before `write_file`/`edit_file` on unclaimed or conflicting workspace files; `SessionStart` injects active claim status. |
+| **Claude Code** | `.claude/settings.json` | `PreToolUse` exits with code `2` before `Edit`/`Write`/`MultiEdit` on unclaimed or conflicting files and prints the required `collab.mjs claim` command to stderr. |
+| **Codex & All Tools** | `.git/hooks/pre-commit` | Blocks `git commit` if any staged file overlaps another agent's active claim or falls outside the committing agent's active claim scope. |
+
+Set `AGENT_COLLAB_POLICY=conflict-only` to allow solo unclaimed edits while still blocking cross-agent collisions, or `AGENT_COLLAB_GUARD=0` for an emergency bypass.
+
+---
+
+## 4. Installing and Checking Parity
 
 From the `MoreAgentSameWork` repository root:
 
-- **Install into any target project (creates both `.agents/skills/` and `.claude/skills/`):**
+- **Install into any target project (creates `.agents/skills/`, `.claude/skills/`, `AGENTS.md`, `CLAUDE.md`, and hard-enforcement hooks):**
   ```bash
-  node install.mjs --target project /path/to/repo --with-instructions
+  node install.mjs --target project /path/to/repo --with-instructions --with-hooks
   ```
 - **Install globally for Antigravity, Claude Code, and Codex:**
   ```bash
@@ -39,6 +53,6 @@ From the `MoreAgentSameWork` repository root:
   ```
 - **Verify zero drift across installed copies:**
   ```bash
-  node install.mjs --check --target project /path/to/repo
+  node install.mjs --check --target project /path/to/repo --with-instructions --with-hooks
   node install.mjs --check --target global
   ```

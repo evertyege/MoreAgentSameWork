@@ -2,13 +2,15 @@
 /**
  * Cross-platform installer & parity checker for multi-agent-collab.
  * Syncs the canonical skill to Antigravity, Claude Code, and OpenAI Codex
- * at either project scope or machine-global scope.
+ * at either project scope or machine-global scope, and optionally wires
+ * hard-enforcement hooks (.agents/hooks.json, .claude/settings.json, Git pre-commit).
  */
 
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import crypto from 'node:crypto';
+import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -18,6 +20,15 @@ const CANONICAL_DIR = path.join(__dirname, 'skills', SKILL_NAME);
 
 const START_MARKER = '<!-- multi-agent-collab:start -->';
 const END_MARKER = '<!-- multi-agent-collab:end -->';
+const HOOK_START = '# multi-agent-collab:start';
+const HOOK_END = '# multi-agent-collab:end';
+
+const AGY_PRE_TOOL_CMD =
+  'node ./skills/multi-agent-collab/scripts/guard.mjs --platform antigravity --event PreToolUse';
+const AGY_SESSION_START_CMD =
+  'node ./skills/multi-agent-collab/scripts/guard.mjs --platform antigravity --event SessionStart';
+const CLAUDE_PRE_TOOL_CMD =
+  'node .claude/skills/multi-agent-collab/scripts/guard.mjs --platform claude --event PreToolUse';
 
 function sha256(filePath) {
   return crypto.createHash('sha256').update(fs.readFileSync(filePath)).digest('hex');
@@ -149,6 +160,179 @@ function upsertMarkedBlock(filePath, snippetPath) {
   return 'appended';
 }
 
+function buildAntigravityHookEntry() {
+  return {
+    SessionStart: [
+      {
+        type: 'command',
+        command: AGY_SESSION_START_CMD,
+        timeout: 10,
+      },
+    ],
+    PreToolUse: [
+      {
+        matcher: 'write_file|edit_file|replace_file_content|multi_replace_file_content|write_to_file',
+        hooks: [
+          {
+            type: 'command',
+            command: AGY_PRE_TOOL_CMD,
+            timeout: 10,
+          },
+        ],
+      },
+    ],
+  };
+}
+
+function buildClaudeHookEntry() {
+  return {
+    matcher: 'Edit|Write|MultiEdit',
+    hooks: [
+      {
+        type: 'command',
+        command: CLAUDE_PRE_TOOL_CMD,
+      },
+    ],
+  };
+}
+
+function readJsonOrEmpty(filePath) {
+  if (!fs.existsSync(filePath)) return {};
+  const raw = fs.readFileSync(filePath, 'utf8').trim();
+  if (!raw) return {};
+  return JSON.parse(raw);
+}
+
+function upsertAntigravityHooks(projectRoot) {
+  const hooksPath = path.join(projectRoot, '.agents', 'hooks.json');
+  fs.mkdirSync(path.dirname(hooksPath), { recursive: true });
+  const existed = fs.existsSync(hooksPath);
+  const data = readJsonOrEmpty(hooksPath);
+  data[SKILL_NAME] = buildAntigravityHookEntry();
+  fs.writeFileSync(hooksPath, `${JSON.stringify(data, null, 2)}\n`, 'utf8');
+  return existed ? 'updated' : 'created';
+}
+
+function upsertClaudeHooks(projectRoot) {
+  const settingsPath = path.join(projectRoot, '.claude', 'settings.json');
+  fs.mkdirSync(path.dirname(settingsPath), { recursive: true });
+  const existed = fs.existsSync(settingsPath);
+  const data = readJsonOrEmpty(settingsPath);
+  if (!data.hooks || typeof data.hooks !== 'object') {
+    data.hooks = {};
+  }
+  const existingPre = Array.isArray(data.hooks.PreToolUse) ? data.hooks.PreToolUse : [];
+  const filtered = existingPre.filter(
+    (group) =>
+      !Array.isArray(group?.hooks) ||
+      !group.hooks.some((h) => typeof h?.command === 'string' && h.command.includes('multi-agent-collab/scripts/guard.mjs'))
+  );
+  filtered.push(buildClaudeHookEntry());
+  data.hooks.PreToolUse = filtered;
+  fs.writeFileSync(settingsPath, `${JSON.stringify(data, null, 2)}\n`, 'utf8');
+  return existed ? 'updated' : 'created';
+}
+
+function upsertGitPreCommitHook(projectRoot) {
+  const gitRes = spawnSync('git', ['rev-parse', '--git-common-dir'], {
+    cwd: projectRoot,
+    encoding: 'utf8',
+    windowsHide: true,
+  });
+  if (gitRes.status !== 0 || !gitRes.stdout.trim()) {
+    return 'skipped (non-git)';
+  }
+  const gitCommonDir = path.resolve(projectRoot, gitRes.stdout.trim());
+  const hookPath = path.join(gitCommonDir, 'hooks', 'pre-commit');
+  fs.mkdirSync(path.dirname(hookPath), { recursive: true });
+
+  const block = [
+    HOOK_START,
+    'GUARD_SCRIPT=""',
+    'if [ -f ".agents/skills/multi-agent-collab/scripts/guard.mjs" ]; then',
+    '  GUARD_SCRIPT=".agents/skills/multi-agent-collab/scripts/guard.mjs"',
+    'elif [ -f ".claude/skills/multi-agent-collab/scripts/guard.mjs" ]; then',
+    '  GUARD_SCRIPT=".claude/skills/multi-agent-collab/scripts/guard.mjs"',
+    'else',
+    '  COMMON_DIR="$(git rev-parse --git-common-dir 2>/dev/null)"',
+    '  if [ -n "$COMMON_DIR" ] && [ -f "$COMMON_DIR/../.agents/skills/multi-agent-collab/scripts/guard.mjs" ]; then',
+    '    GUARD_SCRIPT="$COMMON_DIR/../.agents/skills/multi-agent-collab/scripts/guard.mjs"',
+    '  fi',
+    'fi',
+    'if [ -n "$GUARD_SCRIPT" ]; then',
+    '  node "$GUARD_SCRIPT" --platform git --event pre-commit || exit $?',
+    'fi',
+    HOOK_END,
+  ].join('\n');
+
+  let status;
+  if (!fs.existsSync(hookPath)) {
+    fs.writeFileSync(hookPath, `#!/bin/sh\n${block}\n`, 'utf8');
+    status = 'created';
+  } else {
+    const existing = fs.readFileSync(hookPath, 'utf8').replace(/\r\n/g, '\n');
+    const startIdx = existing.indexOf(HOOK_START);
+    const endIdx = existing.indexOf(HOOK_END);
+    if (startIdx !== -1 && endIdx !== -1 && endIdx > startIdx) {
+      const updated = `${existing.slice(0, startIdx)}${block}${existing.slice(endIdx + HOOK_END.length)}`;
+      fs.writeFileSync(hookPath, updated.endsWith('\n') ? updated : `${updated}\n`, 'utf8');
+      status = 'updated';
+    } else {
+      const sep = existing.endsWith('\n\n') ? '' : existing.endsWith('\n') ? '\n' : '\n\n';
+      fs.writeFileSync(hookPath, `${existing}${sep}${block}\n`, 'utf8');
+      status = 'appended';
+    }
+  }
+
+  try {
+    fs.chmodSync(hookPath, 0o755);
+  } catch {
+    // Ignore chmod limitations on Windows filesystems.
+  }
+  return status;
+}
+
+function checkHooksConfigured(projectRoot) {
+  const issues = [];
+  const agyPath = path.join(projectRoot, '.agents', 'hooks.json');
+  if (!fs.existsSync(agyPath)) {
+    issues.push(`Missing Antigravity hooks file: ${agyPath}`);
+  } else {
+    try {
+      const data = JSON.parse(fs.readFileSync(agyPath, 'utf8'));
+      const entry = data[SKILL_NAME];
+      const hasPre =
+        Array.isArray(entry?.PreToolUse) &&
+        entry.PreToolUse.some((g) => Array.isArray(g?.hooks) && g.hooks.some((h) => h.command === AGY_PRE_TOOL_CMD));
+      if (!hasPre) {
+        issues.push(`Missing or outdated ${SKILL_NAME} PreToolUse hook in ${agyPath}`);
+      }
+    } catch (err) {
+      issues.push(`Invalid JSON in ${agyPath}: ${err.message}`);
+    }
+  }
+
+  const claudePath = path.join(projectRoot, '.claude', 'settings.json');
+  if (!fs.existsSync(claudePath)) {
+    issues.push(`Missing Claude Code settings file: ${claudePath}`);
+  } else {
+    try {
+      const data = JSON.parse(fs.readFileSync(claudePath, 'utf8'));
+      const pre = data?.hooks?.PreToolUse;
+      const hasPre =
+        Array.isArray(pre) &&
+        pre.some((g) => Array.isArray(g?.hooks) && g.hooks.some((h) => h.command === CLAUDE_PRE_TOOL_CMD));
+      if (!hasPre) {
+        issues.push(`Missing or outdated ${SKILL_NAME} PreToolUse hook in ${claudePath}`);
+      }
+    } catch (err) {
+      issues.push(`Invalid JSON in ${claudePath}: ${err.message}`);
+    }
+  }
+
+  return issues;
+}
+
 function resolveTargets(targetKind, projectPath) {
   const home = os.homedir();
   if (targetKind === 'global') {
@@ -178,6 +362,7 @@ function parseArgs(argv) {
   let target = null;
   let projectPath = null;
   let withInstructions = false;
+  let withHooks = false;
   let check = false;
   let help = false;
 
@@ -187,6 +372,8 @@ function parseArgs(argv) {
       help = true;
     } else if (tok === '--with-instructions') {
       withInstructions = true;
+    } else if (tok === '--with-hooks') {
+      withHooks = true;
     } else if (tok === '--check') {
       check = true;
     } else if (tok.startsWith('--target=')) {
@@ -203,16 +390,16 @@ function parseArgs(argv) {
       throw new Error(`Unknown argument: ${tok}`);
     }
   }
-  return { target, projectPath, withInstructions, check, help };
+  return { target, projectPath, withInstructions, withHooks, check, help };
 }
 
 function printUsage() {
   console.log(`multi-agent-collab installer
 
 Usage:
-  node install.mjs --target project <path> [--with-instructions]
+  node install.mjs --target project <path> [--with-instructions] [--with-hooks]
   node install.mjs --target global
-  node install.mjs --check --target project <path> [--with-instructions]
+  node install.mjs --check --target project <path> [--with-instructions] [--with-hooks]
   node install.mjs --check --target global
 `);
 }
@@ -269,6 +456,21 @@ function main() {
           }
         }
       }
+      if (args.withHooks) {
+        if (args.target !== 'project') {
+          throw new Error('--with-hooks is only valid with --target project <path>.');
+        }
+        const root = path.resolve(args.projectPath);
+        const hookIssues = checkHooksConfigured(root);
+        if (hookIssues.length === 0) {
+          console.log('OK [Hooks: .agents/hooks.json & .claude/settings.json]');
+        } else {
+          for (const issue of hookIssues) {
+            console.error(`DRIFT [Hooks]: ${issue}`);
+          }
+          allIssues = allIssues.concat(hookIssues);
+        }
+      }
       process.exit(allIssues.length === 0 ? 0 : 2);
     }
 
@@ -291,6 +493,19 @@ function main() {
         path.join(CANONICAL_DIR, 'assets', 'CLAUDE.snippet.md')
       );
       console.log(`AGENTS.md (${agentsStatus}), CLAUDE.md (${claudeStatus}) in ${root}`);
+    }
+
+    if (args.withHooks) {
+      if (args.target !== 'project') {
+        throw new Error('--with-hooks is only valid with --target project <path>.');
+      }
+      const root = path.resolve(args.projectPath);
+      const agyStatus = upsertAntigravityHooks(root);
+      const claudeStatus = upsertClaudeHooks(root);
+      const gitStatus = upsertGitPreCommitHook(root);
+      console.log(
+        `Hooks wired: .agents/hooks.json (${agyStatus}), .claude/settings.json (${claudeStatus}), git pre-commit (${gitStatus})`
+      );
     }
 
     process.exit(0);

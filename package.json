@@ -1,6 +1,6 @@
 {
   "name": "more-agent-same-work",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "Collision-free multi-agent collaboration skill (multi-agent-collab) for Claude Code, Antigravity, and OpenAI Codex.",
   "type": "module",
   "license": "MIT",
@@ -9,8 +9,8 @@
   },
   "scripts": {
     "test": "node --test test/collab.test.mjs",
-    "check": "node install.mjs --check --target project . --with-instructions",
-    "sync": "node install.mjs --target project . --with-instructions"
+    "check": "node install.mjs --check --target project . --with-instructions --with-hooks",
+    "sync": "node install.mjs --target project . --with-instructions --with-hooks"
   },
   "keywords": [
     "agent-skills",

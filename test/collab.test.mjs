@@ -11,6 +11,7 @@ const __dirname = path.dirname(__filename);
 const ROOT_DIR = path.resolve(__dirname, '..');
 const SKILL_DIR = path.join(ROOT_DIR, 'skills', 'multi-agent-collab');
 const COLLAB_CLI = path.join(SKILL_DIR, 'scripts', 'collab.mjs');
+const GUARD_CLI = path.join(SKILL_DIR, 'scripts', 'guard.mjs');
 const INSTALL_CLI = path.join(ROOT_DIR, 'install.mjs');
 
 const tempDirs = [];
@@ -424,4 +425,186 @@ test('10. Installer idempotency, parity check, and Open Agent Skills / Codex sch
     `short_description length (${shortDescMatch[1].length}) must be 25..64 chars`
   );
   assert.match(openaiYaml, /default_prompt:\s*"[^"]*\$multi-agent-collab[^"]*"/);
+});
+
+test('11. Antigravity PreToolUse and SessionStart hard-enforcement hooks', () => {
+  const dir = makeTempDir('mac-agy-guard-');
+  const outsideFile = path.join(makeTempDir('mac-agy-out-'), 'note.md');
+  const targetFile = path.join(dir, 'src', 'auth.ts');
+
+  const runAgyGuard = (event, payload) =>
+    spawnSync(process.execPath, [GUARD_CLI, '--platform', 'antigravity', '--event', event], {
+      cwd: dir,
+      input: JSON.stringify(payload),
+      encoding: 'utf8',
+      windowsHide: true,
+    });
+
+  // Unclaimed workspace file is DENIED
+  const denied = runAgyGuard('PreToolUse', {
+    cwd: dir,
+    toolCall: { name: 'edit_file', args: { Path: targetFile } },
+  });
+  assert.equal(denied.status, 0);
+  assert.equal(JSON.parse(denied.stdout).decision, 'deny');
+
+  // File outside workspace (e.g. Obsidian vault / artifacts) is ALWAYS ALLOWED
+  const outside = runAgyGuard('PreToolUse', {
+    cwd: dir,
+    toolCall: { name: 'write_file', args: { Path: outsideFile } },
+  });
+  assert.equal(outside.status, 0);
+  assert.equal(JSON.parse(outside.stdout).decision, 'allow');
+
+  // Claimed by antigravity -> ALLOWED
+  assert.equal(runCollab(['claim', '--agent', 'antigravity', '--task', 'auth', '--scope', 'src/auth.ts'], dir).status, 0);
+  const allowed = runAgyGuard('PreToolUse', {
+    cwd: dir,
+    toolCall: { name: 'edit_file', args: { Path: targetFile } },
+  });
+  assert.equal(allowed.status, 0);
+  assert.equal(JSON.parse(allowed.stdout).decision, 'allow');
+
+  // Claimed by another agent (claude) -> DENIED for antigravity
+  assert.equal(runCollab(['claim', '--agent', 'claude', '--task', 'ui', '--scope', 'src/ui/'], dir).status, 0);
+  const blockedOther = runAgyGuard('PreToolUse', {
+    cwd: dir,
+    toolCall: { name: 'write_file', args: { Path: path.join(dir, 'src', 'ui', 'modal.tsx') } },
+  });
+  assert.equal(blockedOther.status, 0);
+  assert.equal(JSON.parse(blockedOther.stdout).decision, 'deny');
+  assert.match(JSON.parse(blockedOther.stdout).reason, /claude\/ui/);
+
+  // SessionStart injects active claim summary
+  const sess = runAgyGuard('SessionStart', { cwd: dir });
+  assert.equal(sess.status, 0);
+  const sessJson = JSON.parse(sess.stdout);
+  assert.ok(Array.isArray(sessJson.injectSteps) && sessJson.injectSteps.length === 1);
+  assert.match(sessJson.injectSteps[0].systemMessage.systemMessage, /2 active claim/);
+});
+
+test('12. Claude Code PreToolUse hard-enforcement hook blocks with exit code 2', () => {
+  const dir = makeTempDir('mac-claude-guard-');
+  const targetFile = path.join(dir, 'src', 'api.ts');
+
+  const runClaudeGuard = (filePath) =>
+    spawnSync(process.execPath, [GUARD_CLI, '--platform', 'claude', '--event', 'PreToolUse'], {
+      cwd: dir,
+      input: JSON.stringify({ cwd: dir, tool_name: 'Edit', tool_input: { file_path: filePath } }),
+      encoding: 'utf8',
+      windowsHide: true,
+    });
+
+  // Unclaimed -> exit 2 with actionable stderr
+  const r1 = runClaudeGuard(targetFile);
+  assert.equal(r1.status, 2);
+  assert.match(r1.stderr, /claim --agent claude/);
+
+  // Owned by codex -> exit 2 naming codex
+  assert.equal(runCollab(['claim', '--agent', 'codex', '--task', 'api', '--scope', 'src/api.ts'], dir).status, 0);
+  const r2 = runClaudeGuard(targetFile);
+  assert.equal(r2.status, 2);
+  assert.match(r2.stderr, /codex\/api/);
+
+  // Release codex, claim as claude -> exit 0
+  assert.equal(runCollab(['release', '--agent', 'codex', '--task', 'api'], dir).status, 0);
+  assert.equal(runCollab(['claim', '--agent', 'claude', '--task', 'api', '--scope', 'src/api.ts'], dir).status, 0);
+  const r3 = runClaudeGuard(targetFile);
+  assert.equal(r3.status, 0);
+});
+
+test('13. Git pre-commit hook blocks conflicting and out-of-scope commits', () => {
+  const parentDir = makeTempDir('mac-precommit-');
+  const repoDir = path.join(parentDir, 'repo');
+  fs.mkdirSync(repoDir);
+  const git = initGitRepo(repoDir);
+
+  // Install skill + hooks into repoDir
+  const inst = spawnSync(
+    process.execPath,
+    [INSTALL_CLI, '--target', 'project', repoDir, '--with-instructions', '--with-hooks'],
+    { encoding: 'utf8', windowsHide: true }
+  );
+  assert.equal(inst.status, 0, inst.stderr);
+
+  // Claude claims src/auth/ in a worktree
+  const wtClaude = runCollab(['worktree', 'create', '--agent', 'claude', '--task', 'auth', '--json'], repoDir);
+  assert.equal(wtClaude.status, 0);
+  assert.equal(runCollab(['claim', '--agent', 'claude', '--task', 'auth', '--scope', 'src/auth/'], wtClaude.json.path).status, 0);
+
+  // Another developer/agent on main tries to commit src/auth/login.ts -> BLOCKED by pre-commit!
+  fs.writeFileSync(path.join(repoDir, 'src', 'auth', 'login.ts'), 'export const login = () => "collision";\n');
+  git(['add', 'src/auth/login.ts'], repoDir);
+  const blockedCommit = spawnSync('git', ['commit', '-m', 'Should be blocked'], {
+    cwd: repoDir,
+    encoding: 'utf8',
+    windowsHide: true,
+  });
+  assert.notEqual(blockedCommit.status, 0);
+  assert.match(blockedCommit.stderr, /claude\/auth/);
+
+  // Inside Claude's worktree, staging an OUT-OF-SCOPE file (src/ui/button.tsx) -> BLOCKED!
+  fs.writeFileSync(path.join(wtClaude.json.path, 'src', 'ui', 'button.tsx'), 'export const Button = () => "bad";\n');
+  git(['add', 'src/ui/button.tsx'], wtClaude.json.path);
+  const outOfScopeCommit = spawnSync('git', ['commit', '-m', 'Out of scope'], {
+    cwd: wtClaude.json.path,
+    encoding: 'utf8',
+    windowsHide: true,
+  });
+  assert.notEqual(outOfScopeCommit.status, 0);
+  assert.match(outOfScopeCommit.stderr, /outside your active claim scope/);
+
+  // Unstage out-of-scope file, stage IN-SCOPE file -> ALLOWED!
+  git(['reset', 'HEAD', '--', 'src/ui/button.tsx'], wtClaude.json.path);
+  fs.writeFileSync(path.join(wtClaude.json.path, 'src', 'auth', 'login.ts'), 'export const login = () => "ok";\n');
+  git(['add', 'src/auth/login.ts'], wtClaude.json.path);
+  const okCommit = spawnSync('git', ['commit', '-m', 'In scope auth fix'], {
+    cwd: wtClaude.json.path,
+    encoding: 'utf8',
+    windowsHide: true,
+  });
+  assert.equal(okCommit.status, 0, okCommit.stderr);
+});
+
+test('14. Installer --with-hooks preserves existing user settings/hooks and passes --check', () => {
+  const projDir = makeTempDir('mac-hooks-inst-');
+  initGitRepo(projDir);
+
+  // Pre-seed user settings & pre-commit hook
+  fs.mkdirSync(path.join(projDir, '.agents'), { recursive: true });
+  fs.mkdirSync(path.join(projDir, '.claude'), { recursive: true });
+  fs.writeFileSync(path.join(projDir, '.agents', 'hooks.json'), JSON.stringify({ 'my-linter': { enabled: true } }, null, 2));
+  fs.writeFileSync(path.join(projDir, '.claude', 'settings.json'), JSON.stringify({ theme: 'dark', hooks: {} }, null, 2));
+  const hookFile = path.join(projDir, '.git', 'hooks', 'pre-commit');
+  fs.mkdirSync(path.dirname(hookFile), { recursive: true });
+  fs.writeFileSync(hookFile, '#!/bin/sh\necho "existing hook"\n');
+
+  // Install twice to test idempotency
+  for (let i = 0; i < 2; i += 1) {
+    const r = spawnSync(
+      process.execPath,
+      [INSTALL_CLI, '--target', 'project', projDir, '--with-instructions', '--with-hooks'],
+      { encoding: 'utf8', windowsHide: true }
+    );
+    assert.equal(r.status, 0, r.stderr);
+  }
+
+  const agyHooks = JSON.parse(fs.readFileSync(path.join(projDir, '.agents', 'hooks.json'), 'utf8'));
+  assert.equal(agyHooks['my-linter'].enabled, true);
+  assert.ok(agyHooks['multi-agent-collab'].PreToolUse);
+
+  const claudeSettings = JSON.parse(fs.readFileSync(path.join(projDir, '.claude', 'settings.json'), 'utf8'));
+  assert.equal(claudeSettings.theme, 'dark');
+  assert.equal(claudeSettings.hooks.PreToolUse.length, 1);
+
+  const preCommit = fs.readFileSync(hookFile, 'utf8');
+  assert.match(preCommit, /existing hook/);
+  assert.equal(preCommit.match(/# multi-agent-collab:start/g)?.length, 1);
+
+  const chk = spawnSync(
+    process.execPath,
+    [INSTALL_CLI, '--check', '--target', 'project', projDir, '--with-instructions', '--with-hooks'],
+    { encoding: 'utf8', windowsHide: true }
+  );
+  assert.equal(chk.status, 0, chk.stdout + chk.stderr);
 });

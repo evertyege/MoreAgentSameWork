@@ -111,5 +111,5 @@ node <skill-dir>/scripts/collab.mjs complete \
 ## Reference Material (Read Only When Needed)
 
 - Detailed conflict resolution, hot-file rules, and merge choreography: [references/protocol.md](./references/protocol.md)
-- Platform discovery paths & invocation for Antigravity, Codex, and Claude Code: [references/platform-adapters.md](./references/platform-adapters.md)
+- Platform discovery paths, hard-enforcement hooks (`guard.mjs`), and setup for Antigravity, Codex, and Claude Code: [references/platform-adapters.md](./references/platform-adapters.md)
 - Drop-in instruction snippets: [assets/AGENTS.snippet.md](./assets/AGENTS.snippet.md) and [assets/CLAUDE.snippet.md](./assets/CLAUDE.snippet.md)

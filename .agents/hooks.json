@@ -1,0 +1,23 @@
+{
+  "multi-agent-collab": {
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "node ./skills/multi-agent-collab/scripts/guard.mjs --platform antigravity --event SessionStart",
+        "timeout": 10
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "write_file|edit_file|replace_file_content|multi_replace_file_content|write_to_file",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node ./skills/multi-agent-collab/scripts/guard.mjs --platform antigravity --event PreToolUse",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  }
+}

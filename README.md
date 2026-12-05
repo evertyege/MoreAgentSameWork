@@ -1,9 +1,15 @@
 # MoreAgentSameWork — `multi-agent-collab`
 
-Zero-dependency **Agent Skills (`SKILL.md`)** coordination protocol and CLI that lets **Claude Code**, **Google Antigravity**, and **OpenAI Codex** work concurrently or sequentially on the same repository without file overwrites, Git conflicts, or lost context.
+[![CI](https://github.com/evertyege/MoreAgentSameWork/actions/workflows/ci.yml/badge.svg)](https://github.com/evertyege/MoreAgentSameWork/actions/workflows/ci.yml)
+
+Zero-dependency **Agent Skills (`SKILL.md`)** coordination protocol, CLI, and **hard-enforcement hook guard** that lets **Claude Code**, **Google Antigravity**, and **OpenAI Codex** work concurrently or sequentially on the same repository without file overwrites, Git conflicts, or lost context.
 
 ## Key Features
 
+- **Hard Enforcement Hooks (`guard.mjs` + `--with-hooks`):** Do not rely on LLM memory alone. Even in long, compacted sessions, deterministic hooks physically block unclaimed or conflicting edits **before** files are modified:
+  - **Antigravity (`.agents/hooks.json`):** `PreToolUse` denies `write_file`/`edit_file` on unclaimed or colliding workspace paths; `SessionStart` injects live active-claim status.
+  - **Claude Code (`.claude/settings.json`):** `PreToolUse` exits with code `2` to block `Edit`/`Write`/`MultiEdit` on unclaimed or colliding files and returns the exact `collab.mjs claim` command.
+  - **Git `pre-commit` Hook (Codex & all tools):** Blocks commits whose staged files overlap another agent's active claim or fall outside the committing agent's claimed scope.
 - **Shared Atomic Ledger (`.git/agent-collab/state.json`):** Stored inside `git rev-parse --git-common-dir` so every Git worktree shares one live lock table without polluting `git status`, guarded by OS-level `O_CREAT | O_EXCL` file locks (`state.lock`) and atomic `rename`.
 - **Git Worktree Isolation (`worktree create`):** Isolates parallel agents into dedicated worktrees (`../.worktrees/<repo>/<agent>-<task>`) and branches (`agent/<agent>/<task>`), with idempotent reuse.
 - **Collision Shield (`claim`):** Reserves exact file, directory, or glob scopes before editing. Case-insensitive path matching and segment-level glob intersection reject overlapping claims with **exit code `2`**.
@@ -13,11 +19,11 @@ Zero-dependency **Agent Skills (`SKILL.md`)** coordination protocol and CLI that
 
 ## Installation
 
-### Install Into a Project
-Syncs `.agents/skills/multi-agent-collab` (Antigravity & Codex) and `.claude/skills/multi-agent-collab` (Claude Code), and idempotently adds coordination pointers to `AGENTS.md` and `CLAUDE.md`:
+### Install Into a Project (Recommended: With Instructions + Hard-Enforcement Hooks)
+Syncs `.agents/skills/multi-agent-collab` (Antigravity & Codex) and `.claude/skills/multi-agent-collab` (Claude Code), adds coordination pointers to `AGENTS.md` and `CLAUDE.md`, and wires `.agents/hooks.json`, `.claude/settings.json`, and `.git/hooks/pre-commit`:
 
 ```bash
-node install.mjs --target project /path/to/repo --with-instructions
+node install.mjs --target project /path/to/repo --with-instructions --with-hooks
 ```
 
 ### Install Globally (All Projects)
@@ -28,12 +34,17 @@ node install.mjs --target global
 ```
 
 ### Verify Parity (`--check`)
-Checks SHA-256 parity across all installed skill copies:
+Checks SHA-256 parity across all installed skill copies, snippets, and hook configs:
 
 ```bash
-node install.mjs --check --target project /path/to/repo --with-instructions
+node install.mjs --check --target project /path/to/repo --with-instructions --with-hooks
 node install.mjs --check --target global
 ```
+
+### Enforcement Policy Controls
+- `AGENT_COLLAB_POLICY=require-claim` (default for `PreToolUse` hooks): blocks edits until the agent holds an active claim covering the target file.
+- `AGENT_COLLAB_POLICY=conflict-only` (default for Git `pre-commit`): allows solo edits/commits when free, while still blocking any conflict with another agent's active claim or out-of-scope edits on a claimed task.
+- `AGENT_COLLAB_GUARD=0`: emergency bypass for a single command.
 
 ## Example Parallel Workflow (Claude + Antigravity + Codex)
 
@@ -58,6 +69,8 @@ node .claude/skills/multi-agent-collab/scripts/collab.mjs complete --agent claud
 ```
 
 ## Running Tests
+
+Verified on Ubuntu, macOS, and Windows via GitHub Actions:
 
 ```bash
 npm test

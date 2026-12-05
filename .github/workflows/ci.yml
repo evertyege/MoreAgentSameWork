@@ -28,7 +28,7 @@ jobs:
           git config --global user.email "ci@example.com"
 
       - name: Check cross-platform skill parity
-        run: node install.mjs --check --target project . --with-instructions
+        run: node install.mjs --check --target project . --with-instructions --with-hooks
 
       - name: Run automated test suite
         run: node --test test/collab.test.mjs
